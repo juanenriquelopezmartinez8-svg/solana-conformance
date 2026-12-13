@@ -1,5 +1,11 @@
 import fd58
-import test_suite.invoke_pb2 as invoke_pb
+from test_suite.context.codec_utils import (
+    decode_acct_state,
+    decode_hex_compact,
+    encode_acct_state,
+    encode_hex_compact,
+)
+import test_suite.protos.invoke_pb2 as invoke_pb
 
 
 def decode_input(instruction_context: invoke_pb.InstrContext):
@@ -10,18 +16,17 @@ def decode_input(instruction_context: invoke_pb.InstrContext):
     Args:
         - instruction_context (invoke_pb.InstrContext): Instruction context (will be modified).
     """
+    # Program ID
     if instruction_context.program_id:
         instruction_context.program_id = fd58.dec32(instruction_context.program_id)
 
+    # Accounts
     for i in range(len(instruction_context.accounts)):
-        if instruction_context.accounts[i].address:
-            instruction_context.accounts[i].address = fd58.dec32(
-                instruction_context.accounts[i].address
-            )
-        if instruction_context.accounts[i].owner:
-            instruction_context.accounts[i].owner = fd58.dec32(
-                instruction_context.accounts[i].owner
-            )
+        decode_acct_state(instruction_context.accounts[i])
+
+    # Data
+    if instruction_context.data:
+        instruction_context.data = decode_hex_compact(instruction_context.data)
 
 
 def encode_input(instruction_context: invoke_pb.InstrContext):
@@ -32,18 +37,17 @@ def encode_input(instruction_context: invoke_pb.InstrContext):
     Args:
         - instruction_context (invoke_pb.InstrContext): Instruction context (will be modified).
     """
+    # Program ID
     if instruction_context.program_id:
         instruction_context.program_id = fd58.enc32(instruction_context.program_id)
 
+    # Accounts
     for i in range(len(instruction_context.accounts)):
-        if instruction_context.accounts[i].address:
-            instruction_context.accounts[i].address = fd58.enc32(
-                instruction_context.accounts[i].address
-            )
-        if instruction_context.accounts[i].owner:
-            instruction_context.accounts[i].owner = fd58.enc32(
-                instruction_context.accounts[i].owner
-            )
+        encode_acct_state(instruction_context.accounts[i])
+
+    # Data
+    if instruction_context.data:
+        instruction_context.data = encode_hex_compact(instruction_context.data)
 
 
 def encode_output(instruction_effects: invoke_pb.InstrEffects):
@@ -54,12 +58,12 @@ def encode_output(instruction_effects: invoke_pb.InstrEffects):
     Args:
         - instruction_effects (invoke_pb.InstrEffects): Instruction effects (will be modified).
     """
+    # Accounts
     for i in range(len(instruction_effects.modified_accounts)):
-        if instruction_effects.modified_accounts[i].address:
-            instruction_effects.modified_accounts[i].address = fd58.enc32(
-                instruction_effects.modified_accounts[i].address
-            )
-        if instruction_effects.modified_accounts[i].owner:
-            instruction_effects.modified_accounts[i].owner = fd58.enc32(
-                instruction_effects.modified_accounts[i].owner
-            )
+        encode_acct_state(instruction_effects.modified_accounts[i])
+
+    # Return data
+    if instruction_effects.return_data:
+        instruction_effects.return_data = encode_hex_compact(
+            instruction_effects.return_data
+        )

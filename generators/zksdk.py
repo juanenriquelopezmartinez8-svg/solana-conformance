@@ -1,8 +1,8 @@
 import base64
 import fd58
 import hashlib
-import test_suite.invoke_pb2 as invoke_pb
-import test_suite.context_pb2 as context_pb
+import test_suite.protos.invoke_pb2 as invoke_pb
+import test_suite.protos.context_pb2 as context_pb
 from enum import Enum
 
 OUTPUT_DIR = "./test-vectors/instr/tests/zksdk"
@@ -846,7 +846,7 @@ for test in test_vectors_agave:
     new_test = test.copy()
     data = new_test.get("data")
     if len(data) > 0:
-        new_test["data"] = bytes([(data[0] + 1)]) + bytes(data[1:])  # modify context
+        new_test["data"] = bytes([data[0] + 1]) + bytes(data[1:])  # modify context
     test_vectors_ctx.append(new_test)
 
 # failure tests because zkp is invalid
@@ -855,7 +855,7 @@ for test in test_vectors_agave:
     new_test = test.copy()
     data = new_test.get("data")
     if len(data) > 0:
-        new_test["data"] = bytes(data[:-1]) + bytes([(data[-1] + 1)])  # modify proof
+        new_test["data"] = bytes(data[:-1]) + bytes([data[-1] + 1])  # modify proof
     test_vectors_proof.append(new_test)
 
 # success tests where proof_data is read from an account

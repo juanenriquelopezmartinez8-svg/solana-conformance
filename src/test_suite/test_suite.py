@@ -1,22 +1,20 @@
 import shutil
 from typing import List
 import typer
-from collections import defaultdict
 import ctypes
-import difflib
 import filecmp
 from glob import glob
 import itertools
-from multiprocessing import Pool
 from pathlib import Path
-import subprocess
+
+from concurrent.futures.process import BrokenProcessPool
 from test_suite.constants import LOG_FILE_SEPARATOR_LENGTH
 from test_suite.fixture_utils import (
     create_fixture,
-    create_fixture_from_context,
     extract_context_from_fixture,
-    write_fixture_to_disk,
+    regenerate_fixture,
 )
+from test_suite.log_utils import log_results
 from test_suite.multiprocessing_utils import (
     decode_single_test_case,
     download_and_process,
@@ -24,39 +22,97 @@ from test_suite.multiprocessing_utils import (
     extract_metadata,
     read_fixture,
     initialize_process_output_buffers,
+    initialize_process_globals_for_extraction,
+    initialize_process_globals_for_decoding,
+    initialize_process_globals_for_download,
+    initialize_process_globals_for_regeneration,
     process_target,
     run_test,
     read_context,
 )
 import test_suite.globals as globals
-from test_suite.util import set_ld_preload_asan
+from test_suite.util import (
+    set_ld_preload_asan,
+    deduplicate_fixtures_by_hash,
+    download_progress_bars,
+    fetch_with_retries,
+    process_items,
+)
+from test_suite.sanitizer_utils import (
+    setup_sanitizer_environment,
+    load_shared_library_safe,
+)
 import resource
 import tqdm
 from test_suite.fuzz_context import *
+import json
 import os
 from urllib.parse import urljoin
 from bs4 import BeautifulSoup
 import time
 import test_suite.features_utils as features_utils
-import test_suite.context_pb2 as context_pb
-import test_suite.pb_utils as pb_utils
+import traceback
+import httpx
+from test_suite.octane_api_client import (
+    OctaneAPIClient,
+    DEFAULT_OCTANE_API_ORIGIN,
+    ReproMetadata,
+)
+from test_suite.octane_utils import octane_api_call, get_octane_api_origin
+
 
 """
 Harness options:
 - InstrHarness
 - TxnHarness
+- BlockHarness
 - SyscallHarness
 - ValidateVM
 - ElfHarness
 """
 
-app = typer.Typer(help=f"Validate effects from clients using Protobuf messages.")
+
+def get_version() -> str:
+    """Get the version string for solana-conformance."""
+    try:
+        from importlib.metadata import version
+
+        return version("solana-conformance")
+    except Exception:
+        return "0.0.0-dev"
+
+
+def version_callback(value: bool):
+    """Print version info and exit."""
+    if value:
+        print(f"solana-conformance {get_version()}")
+        raise typer.Exit()
+
+
+app = typer.Typer(
+    help="Validate effects from clients using Protobuf or FlatBuffers fixtures."
+)
+
+
+@app.callback()
+def main(
+    version: bool = typer.Option(
+        False,
+        "--version",
+        "-V",
+        callback=version_callback,
+        is_eager=True,
+        help="Show version and exit.",
+    ),
+):
+    """Solana Conformance Test Suite."""
+    pass
 
 
 @app.command(help=f"Execute Context or Fixture message(s) and print the Effects.")
 def execute(
     input: Path = typer.Option(
-        None,
+        ...,
         "--input",
         "-i",
         help=f"Input protobuf file or directory of protobuf files",
@@ -68,7 +124,7 @@ def execute(
         help=f"Harness type to use for Context protobufs",
     ),
     shared_library: Path = typer.Option(
-        Path("impl/firedancer/build/native/clang/lib/libfd_exec_sol_compat.so"),
+        ...,
         "--target",
         "-t",
         help="Shared object (.so) target file path to execute",
@@ -85,28 +141,52 @@ def execute(
         "-l",
         help="FD logging level",
     ),
+    no_print_effects: bool = typer.Option(
+        False,
+        "--no-print-effects",
+        "-n",
+        help="Do not print effects to stdout",
+    ),
+    enable_vm_tracing: bool = typer.Option(
+        False,
+        "--enable-vm-tracing",
+        "-evm",
+        help="Enable FD VM tracing",
+    ),
 ):
     # Initialize output buffers and shared library
     initialize_process_output_buffers(randomize_output_buffer=randomize_output_buffer)
-    try:
-        lib = ctypes.CDLL(shared_library)
-        lib.sol_compat_init(log_level)
-        globals.target_libraries[shared_library] = lib
-        globals.reference_shared_library = shared_library
-    except:
-        set_ld_preload_asan()
+    if enable_vm_tracing:
+        os.environ["ENABLE_VM_TRACING"] = "1"
 
-    files_to_exec = list(input.iterdir()) if input.is_dir() else [input]
+    lib = load_shared_library_safe(str(shared_library))
+    lib.sol_compat_init(log_level)
+    globals.target_libraries[shared_library] = lib
+    globals.reference_shared_library = shared_library
+
+    if input.is_file():
+        files_to_exec = [input]
+    else:
+        # Recursively find all files in the directory with supported extensions
+        files_to_exec = []
+        supported_extensions = get_all_supported_extensions()
+        for ext in supported_extensions:
+            for file_path in input.rglob(f"*{ext}"):
+                if file_path.is_file():
+                    files_to_exec.append(file_path)
     for file in files_to_exec:
         print(f"Handling {file}...")
-        if file.suffix == ".fix":
+        if file.suffix == FIXTURE_EXTENSION:
             fn_entrypoint = extract_metadata(file).fn_entrypoint
-            harness_ctx = ENTRYPOINT_HARNESS_MAP[fn_entrypoint]
+            harness_ctx = get_harness_for_entrypoint(fn_entrypoint)
             context = read_fixture(file).input
         else:
             harness_ctx = HARNESS_MAP[default_harness_ctx]
             context = read_context(harness_ctx, file)
-
+            if context is None:
+                fn_entrypoint = extract_metadata(file).fn_entrypoint
+                harness_ctx = get_harness_for_entrypoint(fn_entrypoint)
+                context = read_fixture(file).input
         # Execute and cleanup
         start = time.time()
         effects = process_target(harness_ctx, lib, context)
@@ -133,27 +213,35 @@ def execute(
         if parsed_instruction_effects:
             harness_ctx.effects_human_encode_fn(parsed_instruction_effects)
 
-        print(parsed_instruction_effects)
+        if not no_print_effects:
+            print(parsed_instruction_effects)
 
     lib.sol_compat_fini()
+    return True
 
 
 @app.command(help=f"Extract Context messages from Fixtures.")
 def fix_to_ctx(
     input: Path = typer.Option(
-        Path("fixtures"),
+        ...,
         "--input",
         "-i",
         help=f"Input Fixture file or directory of Fixture files",
     ),
     output_dir: Path = typer.Option(
-        Path("instr"),
+        ...,
         "--output-dir",
         "-o",
         help=f"Output directory for messages",
     ),
     num_processes: int = typer.Option(
         4, "--num-processes", "-p", help="Number of processes to use"
+    ),
+    debug_mode: bool = typer.Option(
+        False,
+        "--debug-mode",
+        "-d",
+        help="Enables debug mode, which spawns a single child process for easier debugging",
     ),
 ):
     # Specify globals
@@ -164,34 +252,52 @@ def fix_to_ctx(
         shutil.rmtree(globals.output_dir)
     globals.output_dir.mkdir(parents=True, exist_ok=True)
 
-    test_cases = list(input.iterdir()) if input.is_dir() else [input]
+    if input.is_file():
+        test_cases = [input]
+    else:
+        # Recursively find all files in the directory with supported extensions
+        test_cases = []
+        supported_extensions = get_all_supported_extensions()
+        for ext in supported_extensions:
+            for file_path in input.rglob(f"*{ext}"):
+                if file_path.is_file():
+                    test_cases.append(file_path)
     num_test_cases = len(test_cases)
 
     print(f"Converting to Fixture messages...")
-    results = []
-    with Pool(processes=num_processes) as pool:
-        for result in tqdm.tqdm(
-            pool.imap(extract_context_from_fixture, test_cases),
-            total=num_test_cases,
-        ):
-            results.append(result)
+    try:
+        results = process_items(
+            test_cases,
+            extract_context_from_fixture,
+            num_processes=num_processes,
+            debug_mode=debug_mode,
+            initializer=initialize_process_globals_for_extraction,
+            initargs=(output_dir,),
+            desc="Converting",
+            use_processes=True,
+        )
+    except BrokenProcessPool:
+        # Detailed crash information is already printed in util.process_items.
+        # Exit cleanly without a full Python traceback.
+        raise typer.Exit(code=1)
 
     print("-" * LOG_FILE_SEPARATOR_LENGTH)
     print(f"{len(results)} total files seen")
     print(f"{sum(results)} files successfully written")
+    return True
 
 
 @app.command(
     help=f"""
              Create test fixtures from a directory of Context and/or Fixture messages.
-             Effects are generated by the target passed in with --solana-target or -s. 
-             You can also pass in additional targets with --target or -t 
+             Effects are generated by the target passed in with --solana-target or -s.
+             You can also pass in additional targets with --target or -t
              and use --keep-passing or -k to only generate effects for test cases that match.
              """
 )
 def create_fixtures(
     input: Path = typer.Option(
-        Path("corpus8"),
+        ...,
         "--input",
         "-i",
         help=f"Input protobuf file or directory of protobuf files",
@@ -203,7 +309,7 @@ def create_fixtures(
         help=f"Harness type to use for Context protobufs",
     ),
     reference_shared_library: Path = typer.Option(
-        Path(os.getenv("SOLFUZZ_TARGET", "impl/lib/libsolfuzz_agave_v2.0.so")),
+        Path(os.getenv("SOLFUZZ_TARGET", "")),
         "--solana-target",
         "-s",
         help="Solana (or ground truth) shared object (.so) target file path",
@@ -216,7 +322,7 @@ def create_fixtures(
         f" Targets must have required function entrypoints defined",
     ),
     output_dir: Path = typer.Option(
-        Path("test_fixtures"),
+        ...,
         "--output-dir",
         "-o",
         help="Output directory for fixtures",
@@ -226,6 +332,12 @@ def create_fixtures(
     ),
     readable: bool = typer.Option(
         False, "--readable", "-r", help="Output fixtures in human-readable format"
+    ),
+    output_format: str = typer.Option(
+        "auto",
+        "--output-format",
+        "-F",
+        help="Output format: 'auto' (upgrade to FlatBuffers when supported), 'protobuf', or 'flatbuffers'",
     ),
     only_keep_passing: bool = typer.Option(
         False, "--keep-passing", "-k", help="Only keep passing test cases"
@@ -239,14 +351,28 @@ def create_fixtures(
         "-l",
         help="FD logging level",
     ),
+    debug_mode: bool = typer.Option(
+        False,
+        "--debug-mode",
+        "-d",
+        help="Enables debug mode, which spawns a single child process for easier debugging",
+    ),
 ):
     # Add Solana library to shared libraries
     shared_libraries = [reference_shared_library] + shared_libraries
+
+    # Validate output format
+    if output_format not in VALID_OUTPUT_FORMATS:
+        print(
+            f"Error: Invalid output format '{output_format}'. Must be one of: {', '.join(VALID_OUTPUT_FORMATS)}"
+        )
+        raise typer.Exit(code=1)
 
     # Specify globals
     globals.output_dir = output_dir
     globals.reference_shared_library = reference_shared_library
     globals.readable = readable
+    globals.output_format = output_format
     globals.only_keep_passing = only_keep_passing
     globals.organize_fixture_dir = organize_fixture_dir
 
@@ -255,32 +381,47 @@ def create_fixtures(
         shutil.rmtree(globals.output_dir)
     globals.output_dir.mkdir(parents=True, exist_ok=True)
 
+    # Set up sanitizer environment before loading any libraries
+    setup_sanitizer_environment(target_libraries=[str(t) for t in shared_libraries])
+
     # Initialize shared library
     for target in shared_libraries:
         # Load in and initialize shared libraries
-        lib = ctypes.CDLL(target)
+        lib = load_shared_library_safe(
+            str(target), target_libraries=[str(t) for t in shared_libraries]
+        )
         lib.sol_compat_init(log_level)
         globals.target_libraries[target] = lib
 
-    test_cases = [input] if input.is_file() else list(input.iterdir())
+    if input.is_file():
+        test_cases = [input]
+    else:
+        # Recursively find all files in the directory with supported extensions
+        test_cases = []
+        supported_extensions = get_all_supported_extensions()
+        for ext in supported_extensions:
+            for file_path in input.rglob(f"*{ext}"):
+                if file_path.is_file():
+                    test_cases.append(file_path)
     num_test_cases = len(test_cases)
 
     globals.default_harness_ctx = HARNESS_MAP[default_harness_ctx]
 
     # Generate the test cases in parallel from files on disk
-    print("Creating fixtures...")
-    write_results = []
-    with Pool(
-        processes=num_processes, initializer=initialize_process_output_buffers
-    ) as pool:
-        for result in tqdm.tqdm(
-            pool.imap(
-                create_fixture,
-                test_cases,
-            ),
-            total=num_test_cases,
-        ):
-            write_results.append(result)
+    print(f"Creating fixtures...")
+    try:
+        write_results = process_items(
+            test_cases,
+            create_fixture,
+            num_processes=num_processes,
+            debug_mode=debug_mode,
+            initializer=initialize_process_output_buffers,
+            desc="Creating fixtures",
+            use_processes=True,
+        )
+    except BrokenProcessPool:
+        # util.process_items has already logged a clear explanation.
+        raise typer.Exit(code=1)
 
     # Clean up
     print("Cleaning up...")
@@ -290,6 +431,9 @@ def create_fixtures(
     print("-" * LOG_FILE_SEPARATOR_LENGTH)
     print(f"{len(write_results)} total files seen")
     print(f"{sum(write_results)} files successfully written")
+
+    # Return success if at least one fixture was written
+    return sum(write_results) > 0
 
 
 @app.command(
@@ -301,7 +445,7 @@ def create_fixtures(
 )
 def run_tests(
     input: Path = typer.Option(
-        Path("corpus8"),
+        ...,
         "--input",
         "-i",
         help=f"Input protobuf file or directory of protobuf files",
@@ -313,13 +457,13 @@ def run_tests(
         help=f"Harness type to use for Context protobufs",
     ),
     reference_shared_library: Path = typer.Option(
-        Path(os.getenv("SOLFUZZ_TARGET", "impl/lib/libsolfuzz_agave_v2.0.so")),
+        Path(os.getenv("SOLFUZZ_TARGET", "")),
         "--solana-target",
         "-s",
         help="Solana (or ground truth) shared object (.so) target file path",
     ),
     shared_libraries: List[Path] = typer.Option(
-        [Path(os.getenv("FIREDANCER_TARGET", "impl/lib/libsolfuzz_firedancer.so"))],
+        [Path(os.getenv("FIREDANCER_TARGET", ""))],
         "--target",
         "-t",
         help="Shared object (.so) target file paths",
@@ -340,7 +484,7 @@ def run_tests(
         help="Randomizes bytes in output buffer before shared library execution",
     ),
     log_chunk_size: int = typer.Option(
-        10000, "--chunk-size", "-c", help="Number of test results per file"
+        10000, "--chunk-size", "-ch", help="Number of test results per file"
     ),
     verbose: bool = typer.Option(
         False,
@@ -352,7 +496,24 @@ def run_tests(
         False,
         "--consensus-mode",
         "-c",
-        help="Only fail on consensus failures. One such effect is to normalize error codes when comparing results",
+        help="Only fail on consensus failures. One such effect is to normalize error codes when comparing results. \
+Note: Cannot be used with --core-bpf-mode or --ignore-compute-units-mode.",
+    ),
+    core_bpf_mode: bool = typer.Option(
+        False,
+        "--core-bpf-mode",
+        "-cb",
+        help="Deliberately skip known mismatches between BPF programs and builtins, only failing on genuine mimatches. \
+For example, builtin programs may throw errors on readonly account state violations sooner than BPF programs, \
+compute unit usage will be different, etc. This feature is primarily used to test a BPF program against a builtin. \
+Note: Cannot be used with --consensus-mode or --ignore-compute-units-mode.",
+    ),
+    ignore_compute_units_mode: bool = typer.Option(
+        False,
+        "--ignore-compute-units",
+        help="Skip mismatches on only compute units. Good for testing two versions of a BPF program, where one is \
+expected to use different amounts of compute units than the other. Note: Cannot be used with --consensus-mode or \
+--core-bpf-mode.",
     ),
     failures_only: bool = typer.Option(
         False,
@@ -378,6 +539,18 @@ def run_tests(
         "-l",
         help="FD logging level",
     ),
+    debug_mode: bool = typer.Option(
+        False,
+        "--debug-mode",
+        "-d",
+        help="Enables debug mode, which spawns a single child process for easier debugging",
+    ),
+    fail_early: bool = typer.Option(
+        False,
+        "--fail-early",
+        "-fe",
+        help="Stop test execution on the first failure",
+    ),
 ):
     # Add Solana library to shared libraries
     shared_libraries = [reference_shared_library] + shared_libraries
@@ -387,18 +560,34 @@ def run_tests(
     globals.reference_shared_library = reference_shared_library
     globals.default_harness_ctx = HARNESS_MAP[default_harness_ctx]
 
+    # Set diff mode if specified
+    if sum([consensus_mode, core_bpf_mode, ignore_compute_units_mode]) > 1:
+        typer.echo(
+            "Error: --consensus-mode, --core-bpf-mode, and --ignore-compute-units-mode cannot be used together.",
+            err=True,
+        )
+        raise typer.Exit(code=1)
     # Set diff mode to consensus if specified
     globals.consensus_mode = consensus_mode
+    # Set diff mode to core_bpf if specified
+    globals.core_bpf_mode = core_bpf_mode
+    # Set diff mode to ignore_compute_units if specified
+    globals.ignore_compute_units_mode = ignore_compute_units_mode
 
     # Create the output directory, if necessary
     if globals.output_dir.exists():
         shutil.rmtree(globals.output_dir)
     globals.output_dir.mkdir(parents=True, exist_ok=True)
 
+    # Set up sanitizer environment before loading any libraries
+    setup_sanitizer_environment(target_libraries=[str(t) for t in shared_libraries])
+
     # Initialize shared libraries
     for target in shared_libraries:
         # Load in and initialize shared libraries
-        lib = ctypes.CDLL(target)
+        lib = load_shared_library_safe(
+            str(target), target_libraries=[str(t) for t in shared_libraries]
+        )
         lib.sol_compat_init(log_level)
         globals.target_libraries[target] = lib
 
@@ -406,80 +595,67 @@ def run_tests(
         log_dir = globals.output_dir / target.stem
         log_dir.mkdir(parents=True, exist_ok=True)
 
-    # Make failed protobuf directory
-    if save_failures:
-        failed_protobufs_dir = globals.output_dir / "failed_protobufs"
-        failed_protobufs_dir.mkdir(parents=True, exist_ok=True)
-    if save_successes:
-        successful_protobufs_dir = globals.output_dir / "successful_protobufs"
-        successful_protobufs_dir.mkdir(parents=True, exist_ok=True)
+    # Collect test cases - recursively search by default
+    if input.is_file():
+        test_cases = [input]
+    else:
+        # Recursively find all files in the directory with supported extensions
+        test_cases = []
+        supported_extensions = get_all_supported_extensions()
+        for ext in supported_extensions:
+            for file_path in input.rglob(f"*{ext}"):
+                if file_path.is_file():
+                    test_cases.append(file_path)
 
-    test_cases = list(input.iterdir()) if input.is_dir() else [input]
     num_test_cases = len(test_cases)
 
     # Process the test results in parallel
     print("Running tests...")
     test_case_results = []
-    with Pool(
-        processes=num_processes,
-        initializer=initialize_process_output_buffers,
-        initargs=(randomize_output_buffer,),
-    ) as pool:
-        for result in tqdm.tqdm(
-            pool.imap(run_test, test_cases),
-            total=num_test_cases,
-        ):
+    if fail_early:
+        # Run tests sequentially and stop on first failure
+        initialize_process_output_buffers(randomize_output_buffer)
+        for test_case in tqdm.tqdm(test_cases, desc="Running tests"):
+            result = run_test(test_case)
             test_case_results.append(result)
+            # Check if test failed
+            if len(result) >= 2 and result[1] == -1:
+                print(
+                    f"\nTest failed: {result[0]}. Stopping execution due to --fail-early option."
+                )
+                break
+    else:
+        # Use process_items utility for parallel/sequential processing
+        try:
+            test_case_results = process_items(
+                items=test_cases,
+                process_func=run_test,
+                num_processes=num_processes,
+                debug_mode=debug_mode,
+                initializer=initialize_process_output_buffers,
+                initargs=(randomize_output_buffer,),
+                desc="Running tests",
+                use_processes=True,
+            )
+        except BrokenProcessPool:
+            # Harness/shared-library crash already reported by util.process_items.
+            raise typer.Exit(code=1)
 
     print("Logging results...")
-    passed = 0
-    failed = 0
-    skipped = 0
-    failed_tests = []
-    skipped_tests = []
-    target_log_files = {target: None for target in shared_libraries}
-    for file_stem, status, stringified_results in test_case_results:
-        if stringified_results is None:
-            skipped += 1
-            skipped_tests.append(file_stem)
-            continue
-
-        for target, string_result in stringified_results.items():
-            if (passed + failed) % log_chunk_size == 0:
-                if target_log_files[target]:
-                    target_log_files[target].close()
-                target_log_files[target] = open(
-                    globals.output_dir / target.stem / (file_stem + ".txt"), "w"
-                )
-
-            if not failures_only or status == -1:
-                target_log_files[target].write(
-                    file_stem
-                    + ":\n"
-                    + string_result
-                    + "\n"
-                    + "-" * LOG_FILE_SEPARATOR_LENGTH
-                    + "\n"
-                )
-
-        if status == 1:
-            passed += 1
-            if save_successes:
-                successful_protobufs = list(input.glob(f"{file_stem}*"))
-                for successful_protobuf in successful_protobufs:
-                    shutil.copy(successful_protobuf, successful_protobufs_dir)
-        elif status == -1:
-            failed += 1
-            failed_tests.append(file_stem)
-            if save_failures:
-                failed_protobufs = list(input.glob(f"{file_stem}*"))
-                for failed_protobuf in failed_protobufs:
-                    shutil.copy(failed_protobuf, failed_protobufs_dir)
+    passed, failed, skipped, target_log_files, failed_tests, skipped_tests = (
+        log_results(
+            test_cases,
+            test_case_results,
+            shared_libraries,
+            log_chunk_size,
+            failures_only,
+            save_failures,
+            save_successes,
+        )
+    )
 
     print("Cleaning up...")
     for target in shared_libraries:
-        if target_log_files[target]:
-            target_log_files[target].close()
         globals.target_libraries[target].sol_compat_fini()
 
     peak_memory_usage_kb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
@@ -505,17 +681,20 @@ def run_tests(
         ):
             print(f"Diff between {name1} and {name2}: vimdiff {file1} {file2}")
 
+    success = (failed == 0) and (skipped == 0) and (passed > 0)
+    return success
+
 
 @app.command(help=f"Convert Context and/or Fixture messages to human-readable format.")
 def decode_protobufs(
     input: Path = typer.Option(
-        Path("raw_context"),
+        ...,
         "--input",
         "-i",
         help=f"Input protobuf file or directory of protobuf files",
     ),
     output_dir: Path = typer.Option(
-        Path("readable_context"),
+        ...,
         "--output-dir",
         "-o",
         help=f"Output directory for base58-encoded, Context and/or Fixture human-readable messages",
@@ -529,6 +708,12 @@ def decode_protobufs(
         "-h",
         help=f"Harness type to use for Context protobufs",
     ),
+    debug_mode: bool = typer.Option(
+        False,
+        "--debug-mode",
+        "-d",
+        help="Enables debug mode, which spawns a single child process for easier debugging",
+    ),
 ):
     globals.output_dir = output_dir
 
@@ -538,20 +723,37 @@ def decode_protobufs(
     globals.output_dir.mkdir(parents=True, exist_ok=True)
     globals.default_harness_ctx = HARNESS_MAP[default_harness_ctx]
 
-    test_cases = list(input.iterdir()) if input.is_dir() else [input]
+    if input.is_file():
+        test_cases = [input]
+    else:
+        # Recursively find all files in the directory with supported extensions
+        test_cases = []
+        supported_extensions = get_all_supported_extensions()
+        for ext in supported_extensions:
+            for file_path in input.rglob(f"*{ext}"):
+                if file_path.is_file():
+                    test_cases.append(file_path)
     num_test_cases = len(test_cases)
 
-    write_results = []
-    with Pool(processes=num_processes) as pool:
-        for result in tqdm.tqdm(
-            pool.imap(decode_single_test_case, test_cases),
-            total=num_test_cases,
-        ):
-            write_results.append(result)
+    try:
+        write_results = process_items(
+            test_cases,
+            decode_single_test_case,
+            num_processes=num_processes,
+            debug_mode=debug_mode,
+            initializer=initialize_process_globals_for_decoding,
+            initargs=(output_dir, HARNESS_MAP[default_harness_ctx]),
+            desc="Decoding",
+            use_processes=True,
+        )
+    except BrokenProcessPool:
+        # Worker crash already described: exit without a verbose traceback.
+        raise typer.Exit(code=1)
 
     print("-" * LOG_FILE_SEPARATOR_LENGTH)
     print(f"{len(write_results)} total files seen")
     print(f"{sum(write_results)} files successfully written")
+    return True
 
 
 @app.command(help=f"List harness types available for use.")
@@ -560,18 +762,604 @@ def list_harness_types():
     print("Available harness types:")
     for name in HARNESS_MAP:
         print(f"- {name}")
+    return True
+
+
+@app.command(help="Check FlatBuffers and other dependencies status.")
+def check_deps():
+    """
+    Check if all dependencies are properly installed and configured.
+
+    This is useful for troubleshooting issues with FlatBuffers fixtures.
+    """
+    from test_suite.flatbuffers_utils import print_dependency_status
+
+    ready = print_dependency_status()
+    return ready
+
+
+@app.command(help="Validate fixture files and report their format and status.")
+def validate_fixtures(
+    input_dir: Path = typer.Option(
+        ...,
+        "--input",
+        "-i",
+        help="Input fixture file or directory of fixture files",
+    ),
+    verbose: bool = typer.Option(
+        False,
+        "--verbose",
+        "-v",
+        help="Show detailed information for each fixture",
+    ),
+):
+    """
+    Validate fixture files and report their format (Protobuf or FlatBuffers).
+
+    Useful for debugging fixture loading issues or verifying downloads.
+    """
+    from test_suite.flatbuffers_utils import FixtureLoader
+
+    if input_dir.is_file():
+        files = [input_dir]
+    else:
+        files = []
+        for ext in get_all_supported_extensions():
+            files.extend(input_dir.glob(f"*{ext}"))
+
+    if not files:
+        print(f"No fixture files found in {input_dir}")
+        return False
+
+    valid_count = 0
+    invalid_count = 0
+    format_counts = {"protobuf": 0, "flatbuffers": 0, "unknown": 0}
+
+    for filepath in sorted(files):
+        loader = FixtureLoader(filepath)
+
+        if loader.is_valid:
+            valid_count += 1
+            format_counts[loader.format_type] += 1
+            if verbose:
+                entrypoint = loader.fn_entrypoint or "N/A"
+                print(f"[OK] {filepath.name}")
+                print(f"     Format: {loader.format_type}")
+                print(f"     Entrypoint: {entrypoint}")
+        else:
+            invalid_count += 1
+            format_counts["unknown"] += 1
+            if verbose:
+                print(f"[FAIL] {filepath.name}")
+                print(f"       Error: {loader.error_message}")
+            else:
+                print(f"[FAIL] {filepath.name}: {loader.error_message}")
+
+    print()
+    print(f"Summary: {len(files)} files checked")
+    print(f"  Valid:   {valid_count}")
+    print(f"  Invalid: {invalid_count}")
+    print(
+        f"  Formats: {format_counts['protobuf']} Protobuf, {format_counts['flatbuffers']} FlatBuffers"
+    )
+
+    return invalid_count == 0
+
+
+@app.command(help=f"List all available repro lineages.")
+def list_repros(
+    lineage: str = typer.Option(
+        None,
+        "--lineage",
+        "-l",
+        help="Filter to specific lineage (shows all repros in that lineage)",
+    ),
+):
+    """List all repro lineages with their counts, or all repros in a specific lineage."""
+
+    api_origin = get_octane_api_origin()
+    if lineage:
+        print(f"Fetching repros for lineage '{lineage}' at {api_origin}...")
+    else:
+        print(f"Fetching repro index at {api_origin}...")
+
+    def fetch_repros(client):
+        # Pass lineage filter to server for efficient filtering
+        lineages_filter = [lineage] if lineage else None
+        return client.list_repros(lineages=lineages_filter)
+
+    response = octane_api_call(fetch_repros, api_origin=api_origin)
+
+    # Display the results in a nice table format
+    print(f"\nBundle ID: {response.bundle_id}\n")
+
+    if lineage:
+        # Show all repros in the specified lineage
+        if lineage not in response.lineages:
+            print(f"[ERROR] Lineage '{lineage}' not found")
+            print(f"\nAvailable lineages:")
+            for name in sorted(response.lineages.keys()):
+                print(f"  - {name}")
+            raise typer.Exit(code=1)
+
+        repros = response.lineages[lineage]
+        print(f"Lineage: {lineage}")
+        print(f"Total repros: {len(repros)}\n")
+
+        # Print header
+        print(f"{'HASH':<70} {'COUNT':<8} {'VERIFIED':<10} {'CREATED':<20}")
+        print("─" * 110)
+
+        # Print each repro
+        for repro in sorted(repros, key=lambda r: r.created_at, reverse=True):
+            verified_str = "Yes" if repro.all_verified else "No"
+            created_str = (
+                repro.created_at.strftime("%Y-%m-%d %H:%M:%S")
+                if repro.created_at
+                else "N/A"
+            )
+            print(
+                f"{repro.hash:<70} {repro.count:<8} {verified_str:<10} {created_str:<20}"
+            )
+
+        verified_count = sum(1 for r in repros if r.all_verified)
+        print(f"\nTotal: {len(repros)} repro(s), {verified_count} verified")
+    else:
+        # Print each lineage in a table
+        print(f"{'LINEAGE':<40} {'COUNT':<10} {'VERIFIED':<10}")
+        print("─" * 60)
+
+        for lineage_name, repros in sorted(response.lineages.items()):
+            total_count = sum(r.count for r in repros)
+            verified_count = sum(r.count for r in repros if r.all_verified)
+            print(f"{lineage_name:<40} {total_count:<10} {verified_count:<10}")
+
+        print(f"\nFound {len(response.lineages)} lineage(s).")
+
+    return True
+
+
+@app.command(help="Download fixtures for a single repro hash.")
+def download_fixture(
+    repro_hash: str = typer.Argument(
+        ...,
+        help="Hash of the repro to download",
+    ),
+    lineage: str = typer.Option(
+        ...,
+        "--lineage",
+        "-l",
+        help="Lineage name (e.g., sol_vm_syscall_cpi_rust_diff_hf)",
+    ),
+    output_dir: Path = typer.Option(
+        Path("./downloads"),
+        "--output-dir",
+        "-o",
+        help="Output directory for downloaded repro",
+    ),
+):
+    """Download and extract fixture(s) for a single repro hash."""
+    # Create output directories
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    inputs_dir = output_dir / "inputs"
+    inputs_dir.mkdir(parents=True, exist_ok=True)
+
+    # Set globals for download_and_process
+    globals.output_dir = output_dir
+    globals.inputs_dir = inputs_dir
+
+    try:
+        api_origin = get_octane_api_origin()
+        print(f"\nUsing Octane API at {api_origin}")
+
+        print(
+            f"\nDownloading fixture(s) for repro {repro_hash} from lineage {lineage}...\n"
+        )
+
+        # Download the repro
+        result = download_and_process((lineage, repro_hash))
+
+        # Handle result
+        if isinstance(result, dict):
+            if result.get("success"):
+                print(f"Success!")
+                print(f"   Repro: {result['repro']}")
+                print(f"   Artifacts: {result.get('artifacts', 0)}")
+                print(f"   Fixtures: {result.get('fixtures', 0)}")
+            else:
+                print(f"[ERROR] Failed: {result['message']}")
+                raise typer.Exit(code=1)
+        else:
+            # Legacy string result
+            if result.startswith("Error") or result.startswith("Failed"):
+                print(f"[ERROR] {result}")
+                raise typer.Exit(code=1)
+            else:
+                print(f"{result}")
+
+        # Show output location
+        supported_extensions = get_all_supported_extensions()
+        actual_fixtures = sum(
+            len(list(inputs_dir.glob(f"*{ext}"))) for ext in supported_extensions
+        )
+        print(f"   Total fixtures on disk: {actual_fixtures}")
+        print(f"   Output directory: {output_dir}")
+        print(f"   Fixtures directory: {inputs_dir}")
+
+    except httpx.HTTPError as e:
+        print(f"[ERROR] HTTP request failed: {e}")
+        if hasattr(e, "response") and e.response:
+            print(f"[ERROR] Response: {e.response.text}")
+        raise typer.Exit(code=1)
+    except typer.Exit:
+        # Allow clean exits (e.g. from process_items) without extra tracebacks.
+        raise
+    except Exception as e:
+        print(f"[ERROR] Failed to download fixtures: {e}")
+        traceback.print_exc()
+        raise typer.Exit(code=1)
+
+
+@app.command(help="Download fixtures for verified repros in specified lineages.")
+def download_fixtures(
+    output_dir: Path = typer.Option(
+        Path("./downloads"),
+        "--output-dir",
+        "-o",
+        help="Output directory for downloaded repros",
+    ),
+    section_names: str = typer.Option(
+        ...,
+        "--section-names",
+        "-n",
+        help="Comma-delimited list of lineage names to download",
+    ),
+    section_limit: int = typer.Option(
+        0,
+        "--section-limit",
+        "-l",
+        help="Limit number of repros per lineage (0 = all verified)",
+    ),
+    num_processes: int = typer.Option(
+        4,
+        "--num-processes",
+        "-p",
+        help="Number of parallel download processes",
+    ),
+):
+    """Download and extract fixtures for verified repros."""
+    # Create output directories
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    inputs_dir = output_dir / "inputs"
+    inputs_dir.mkdir(parents=True, exist_ok=True)
+
+    # Set globals for download_and_process
+    globals.output_dir = output_dir
+    globals.inputs_dir = inputs_dir
+
+    try:
+        # Create HTTP client and fetch repros
+        section_names_list = section_names.split(",")
+        download_list = []
+
+        api_origin = get_octane_api_origin()
+        print(f"Using Octane API at {api_origin}")
+        print(f"Fetching repro index...")
+
+        def fetch_repros(client):
+            return client.list_repros(lineages=section_names_list)
+
+        response = octane_api_call(fetch_repros, api_origin=api_origin)
+
+        print(f"Bundle ID: {response.bundle_id}\n")
+
+        # Process each requested lineage and build metadata cache in one pass
+        metadata_cache = {}
+
+        for section_name in section_names_list:
+            section_name = section_name.strip()
+            print(f"Processing lineage: {section_name}")
+
+            # Get repros for this lineage
+            lineage_repros = response.lineages.get(section_name, [])
+            if not lineage_repros:
+                print(f"  [WARNING] No repros found for lineage {section_name}")
+                continue
+
+            # Filter to verified repros only
+            verified_repros = [r for r in lineage_repros if r.all_verified]
+
+            if section_limit > 0:
+                verified_repros = verified_repros[:section_limit]
+
+            if len(verified_repros) == 0:
+                print(f"  [WARNING] No verified repros found for {section_name}")
+                continue
+
+            # Add to download list and cache metadata in one pass
+            for repro in verified_repros:
+                download_list.append((section_name, repro.hash))
+                # Cache metadata directly
+                if repro.bug_record:
+                    metadata = ReproMetadata.from_bug_record(repro.bug_record)
+                    metadata_cache[repro.hash] = metadata
+
+            print(f"  Found {len(verified_repros)} verified repro(s)")
+
+        if not download_list:
+            print("\n[ERROR] No repros to download")
+            raise typer.Exit(code=1)
+
+        print(
+            f"\nCached metadata for {len(metadata_cache)} repro(s) from initial fetch"
+        )
+        for repro_hash, metadata in metadata_cache.items():
+            print(
+                f"    Repro {repro_hash[:8]} ({metadata.lineage}): {len(metadata.artifact_hashes)} artifact(s)"
+            )
+
+        print(f"  Cached metadata for {len(metadata_cache)} repro(s)\n")
+
+        # Store metadata cache in globals so workers can access it
+        globals.repro_metadata_cache = metadata_cache
+
+        print(f"Downloading {len(download_list)} repro(s)...\n")
+
+        with download_progress_bars(len(download_list), "repro") as item_pbar:
+            results = process_items(
+                items=download_list,
+                process_func=download_and_process,
+                num_processes=num_processes,
+                initializer=initialize_process_globals_for_download,
+                initargs=(output_dir, inputs_dir, metadata_cache),
+                shared_progress_bar=item_pbar,
+            )
+
+        total_artifacts = 0
+        total_fixtures = 0
+        total_downloaded = 0
+        total_cached = 0
+        for result in results:
+            if isinstance(result, dict):
+                if result.get("success"):
+                    total_artifacts += result.get("artifacts", 0)
+                    total_fixtures += result.get("fixtures", 0)
+                    total_downloaded += result.get("downloaded", 0)
+                    total_cached += result.get("cached", 0)
+                else:
+                    print(f"  [WARNING] {result['repro']}: {result['message']}")
+            else:
+                if result.startswith("Error") or result.startswith("Failed"):
+                    print(f"  [WARNING] {result}")
+
+        # Count fixtures and summarize results
+        supported_extensions = get_all_supported_extensions()
+        actual_fixtures = sum(
+            len(list(inputs_dir.glob(f"*{ext}"))) for ext in supported_extensions
+        )
+        successful = sum(
+            1
+            for r in results
+            if (isinstance(r, dict) and r.get("success"))
+            or (isinstance(r, str) and r.startswith("Processed"))
+        )
+        failed = len(results) - successful
+
+        print(f"\nDownload complete!")
+        print(
+            f"   Total artifacts: {total_artifacts} ({total_downloaded} downloaded, {total_cached} cached)"
+        )
+        print(f"   Total fixtures: {actual_fixtures}")
+        print(f"   Successful: {successful}/{len(download_list)}")
+        if failed > 0:
+            print(f"   Failed: {failed}")
+        print(f"   Output directory: {output_dir}")
+        print(f"   Fixtures directory: {inputs_dir}")
+
+    except httpx.HTTPError as e:
+        print(f"[ERROR] HTTP request failed: {e}")
+        if hasattr(e, "response") and e.response:
+            print(f"[ERROR] Response: {e.response.text}")
+        raise typer.Exit(code=1)
+    except typer.Exit:
+        raise
+    except Exception as e:
+        print(f"[ERROR] Failed to download fixtures: {e}")
+        traceback.print_exc()
+        raise typer.Exit(code=1)
+
+
+@app.command(help="Download a single crash file by hash.")
+def download_crash(
+    repro_hash: str = typer.Argument(
+        ...,
+        help="Hash of the repro to download (crash)",
+    ),
+    lineage: str = typer.Option(
+        ...,
+        "--lineage",
+        "-l",
+        help="Lineage name (e.g., sol_vm_syscall_cpi_rust_diff_hf)",
+    ),
+    output_dir: Path = typer.Option(
+        Path("./downloads"),
+        "--output-dir",
+        "-o",
+        help="Output directory for downloaded crash",
+    ),
+):
+    """Download a single crash (repro) file."""
+    # Create output directories
+    output_dir.mkdir(parents=True, exist_ok=True)
+    crashes_dir = output_dir / "crashes" / lineage
+    crashes_dir.mkdir(parents=True, exist_ok=True)
+
+    # Set globals
+
+    try:
+        api_origin = get_octane_api_origin()
+        print(f"Using Octane API at {api_origin}")
+        with OctaneAPIClient(
+            api_origin=api_origin,
+            http2=True,
+        ) as client:
+            print(f"Downloading crash {repro_hash} from lineage {lineage}...")
+            # Use download_crash_data to prefer .fuzz files over .fix files
+            data = client.download_crash_data(
+                repro_hash,
+                lineage,
+                desc=f"Downloading {repro_hash[:8]}.crash",
+            )
+            out_path = crashes_dir / f"{repro_hash}.crash"
+            with open(out_path, "wb") as f:
+                f.write(data)
+            print(f"Saved: {out_path}")
+    except httpx.HTTPError as e:
+        print(f"[ERROR] HTTP request failed: {e}")
+        if hasattr(e, "response") and e.response:
+            print(f"[ERROR] Response: {e.response.text}")
+        raise typer.Exit(code=1)
+    except typer.Exit:
+        raise
+    except Exception as e:
+        print(f"[ERROR] Failed to download crash: {e}")
+        traceback.print_exc()
+        raise typer.Exit(code=1)
+
+
+@app.command(help="Download crash files for specified lineages.")
+def download_crashes(
+    output_dir: Path = typer.Option(
+        Path("./downloads"),
+        "--output-dir",
+        "-o",
+        help="Output directory for downloaded crashes",
+    ),
+    section_names: str = typer.Option(
+        ...,
+        "--section-names",
+        "-n",
+        help="Comma-delimited list of lineage names to download",
+    ),
+    section_limit: int = typer.Option(
+        0,
+        "--section-limit",
+        "-l",
+        help="Limit number of crashes per lineage (0 = all verified)",
+    ),
+    num_processes: int = typer.Option(
+        4,
+        "--num-processes",
+        "-p",
+        help="Number of parallel download processes",
+    ),
+):
+    """Download raw crash files (repros) for given lineages."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    # Set globals
+
+    try:
+        section_names_list = [s.strip() for s in section_names.split(",") if s.strip()]
+
+        api_origin = get_octane_api_origin()
+        print(f"Using Octane API at {api_origin}")
+        print(f"Fetching repro index...")
+
+        def fetch_repros(client):
+            return client.list_repros(
+                lineages=section_names_list if section_names_list else None
+            )
+
+        response = octane_api_call(fetch_repros, api_origin=api_origin)
+
+        # Prepare worker globals and task list, building metadata cache in one pass
+        globals.output_dir = output_dir
+        download_list = []
+        metadata_cache = {}
+
+        for lineage in section_names_list:
+            lineage_repros = response.lineages.get(lineage, [])
+            if not lineage_repros:
+                print(f"[WARNING] No repros found for lineage {lineage}")
+                continue
+            verified = [r for r in lineage_repros if r.all_verified]
+            if section_limit > 0:
+                verified = verified[:section_limit]
+            if not verified:
+                print(f"[WARNING] No verified repros for {lineage}")
+                continue
+            for repro in verified:
+                download_list.append((lineage, repro.hash))
+                # Cache metadata directly
+                if repro.bug_record:
+                    metadata = ReproMetadata.from_bug_record(repro.bug_record)
+                    metadata_cache[repro.hash] = metadata
+
+        # Build metadata cache
+        if download_list:
+            print(
+                f"\nCached metadata for {len(metadata_cache)} repro(s) from initial fetch"
+            )
+            for repro_hash, metadata in metadata_cache.items():
+                print(
+                    f"    Repro {repro_hash[:8]} ({metadata.lineage}): {len(metadata.artifact_hashes)} artifact(s)"
+                )
+            globals.repro_metadata_cache = metadata_cache
+
+        from test_suite.multiprocessing_utils import download_single_crash
+
+        print(f"Downloading {len(download_list)} crash file(s) ...")
+
+        with download_progress_bars(len(download_list), "crash") as item_pbar:
+            results = process_items(
+                items=download_list,
+                process_func=download_single_crash,
+                num_processes=num_processes,
+                debug_mode=False,
+                initializer=initialize_process_globals_for_download,
+                initargs=(output_dir, None, metadata_cache),
+                shared_progress_bar=item_pbar,
+            )
+
+        total = len(download_list)
+        saved = sum(
+            1 for r in results if isinstance(r, dict) and r.get("downloaded", 0) == 1
+        )
+        cached = sum(
+            1 for r in results if isinstance(r, dict) and r.get("cached", 0) == 1
+        )
+        failed = total - (saved + cached)
+
+        print(
+            f"\nDownload complete: saved {saved}, cached {cached}, failed {failed} (total {total})"
+        )
+        print(f"Output directory: {output_dir}")
+    except httpx.HTTPError as e:
+        print(f"[ERROR] HTTP request failed: {e}")
+        if hasattr(e, "response") and e.response:
+            print(f"[ERROR] Response: {e.response.text}")
+        raise typer.Exit(code=1)
+    except typer.Exit:
+        raise
+    except Exception as e:
+        print(f"[ERROR] Failed to download crashes: {e}")
+        traceback.print_exc()
+        raise typer.Exit(code=1)
 
 
 @app.command(
     help=f"""
-            Run tests on a set of targets with a list of FuzzCorp mismatch links.
+            Run tests on a set of targets with repros.
 
             Note: each `.so` target filename must be unique.
             """
 )
 def debug_mismatches(
     reference_shared_library: Path = typer.Option(
-        Path(os.getenv("SOLFUZZ_TARGET", "impl/lib/libsolfuzz_agave_v2.0.so")),
+        Path(os.getenv("SOLFUZZ_TARGET", "")),
         "--solana-target",
         "-s",
         help="Solana (or ground truth) shared object (.so) target file path",
@@ -583,40 +1371,31 @@ def debug_mismatches(
         help=f"Harness type to use for Context protobufs",
     ),
     shared_libraries: List[Path] = typer.Option(
-        [Path(os.getenv("FIREDANCER_TARGET", "impl/lib/libsolfuzz_firedancer.so"))],
+        [Path(os.getenv("FIREDANCER_TARGET", ""))],
         "--target",
         "-t",
         help="Shared object (.so) target file paths (pairs with --keep-passing)."
         f" Targets must have required function entrypoints defined",
     ),
     output_dir: Path = typer.Option(
-        Path("debug_mismatch"),
+        ...,
         "--output-dir",
         "-o",
         help=f"Output directory for messages",
     ),
     repro_urls: str = typer.Option(
-        "", "--repro-urls", "-u", help="Comma-delimited list of FuzzCorp mismatch links"
+        "", "--repro-urls", "-u", help="Comma-delimited list of repro URLs"
     ),
     section_names: str = typer.Option(
         "",
         "--section-names",
         "-n",
-        help="Comma-delimited list of FuzzCorp section names",
-    ),
-    fuzzcorp_url: str = typer.Option(
-        os.getenv(
-            "FUZZCORP_URL",
-            "https://api.dev.fuzzcorp.asymmetric.re/uglyweb/firedancer-io/solfuzz/bugs/",
-        ),
-        "--fuzzcorp-url",
-        "-f",
-        help="Comma-delimited list of FuzzCorp section names",
+        help="Comma-delimited list of lineage names",
     ),
     log_level: int = typer.Option(
         5,
         "--log-level",
-        "-l",
+        "-L",
         help="FD logging level",
     ),
     randomize_output_buffer: bool = typer.Option(
@@ -631,7 +1410,298 @@ def debug_mismatches(
     section_limit: int = typer.Option(
         0, "--section-limit", "-l", help="Limit number of fixture per section"
     ),
+    debug_mode: bool = typer.Option(
+        False,
+        "--debug-mode",
+        "-d",
+        help="Enables debug mode, which spawns a single child process for easier debugging",
+    ),
 ):
+    initialize_process_output_buffers(randomize_output_buffer=randomize_output_buffer)
+
+    globals.output_dir = output_dir
+    globals.output_dir.mkdir(parents=True, exist_ok=True)
+
+    globals.inputs_dir = globals.output_dir / "inputs"
+    globals.inputs_dir.mkdir(parents=True, exist_ok=True)
+
+    repro_urls_list = repro_urls.split(",") if repro_urls else []
+    section_names_list = section_names.split(",") if section_names else []
+
+    custom_data_urls = []
+
+    api_origin = get_octane_api_origin()
+    print(f"Using Octane API at {api_origin}")
+    print(f"Fetching repro index...")
+
+    def fetch_repros(client):
+        return client.list_repros(
+            lineages=section_names_list if section_names_list else None
+        )
+
+    response = octane_api_call(fetch_repros, api_origin=api_origin)
+
+    # Process each requested lineage and build metadata cache in one pass
+    metadata_cache = {}
+
+    for section_name in section_names_list:
+        print(f"Fetching crashes for lineage {section_name} ...")
+
+        # Get repros for this lineage
+        lineage_repros = response.lineages.get(section_name, [])
+        if not lineage_repros:
+            print(f"No repros found for lineage {section_name}")
+            continue
+
+        # Filter to verified repros only
+        verified_repros = [r for r in lineage_repros if r.all_verified]
+
+        if section_limit != 0:
+            verified_repros = verified_repros[:section_limit]
+
+        if len(verified_repros) == 0:
+            print(f"No verified repros found for {section_name}")
+            continue
+
+        # Add to download list and cache metadata in one pass
+        for repro in verified_repros:
+            custom_data_urls.append((section_name, repro.hash))
+            # Cache metadata directly
+            if repro.bug_record:
+                metadata = ReproMetadata.from_bug_record(repro.bug_record)
+                metadata_cache[repro.hash] = metadata
+
+        print(f"Found {len(verified_repros)} verified repro(s) for {section_name}")
+
+    num_test_cases = len(custom_data_urls)
+
+    if num_test_cases > 0:
+        print(f"Cached metadata for {len(metadata_cache)} repro(s) from initial fetch")
+        for repro_hash, metadata in metadata_cache.items():
+            print(
+                f"    Repro {repro_hash[:8]} ({metadata.lineage}): {len(metadata.artifact_hashes)} artifact(s)"
+            )
+
+        print(f"  Cached metadata for {len(metadata_cache)} repro(s)")
+
+        if len(metadata_cache) == 0 and num_test_cases > 0:
+            print(
+                f"  [WARNING] Failed to prefetch metadata. Will fetch individually per repro."
+            )
+            print(f"  [WARNING] This will be significantly slower and may timeout.")
+            print(f"  [WARNING] The API may be in a degraded state.\n")
+        else:
+            print()
+
+        globals.repro_metadata_cache = metadata_cache
+
+    print(f"Downloading {num_test_cases} tests...")
+
+    with download_progress_bars(num_test_cases, "repro") as item_pbar:
+        results = process_items(
+            custom_data_urls,
+            download_and_process,
+            num_processes=num_processes,
+            debug_mode=debug_mode,
+            initializer=initialize_process_globals_for_download,
+            initargs=(output_dir, globals.inputs_dir, metadata_cache),
+            shared_progress_bar=item_pbar,
+        )
+
+    # Print download results summary
+    successful_downloads = [r for r in results if r and r.get("success")]
+    failed_downloads = [r for r in results if r and not r.get("success")]
+    print(
+        f"\nDownload summary: {len(successful_downloads)} succeeded, {len(failed_downloads)} failed"
+    )
+
+    if failed_downloads:
+        print(f"\n[WARNING] Failed downloads:")
+        for failure in failed_downloads:
+            print(
+                f"  - {failure.get('repro', 'unknown')}: {failure.get('message', 'unknown error')}"
+            )
+
+    repro_custom = globals.output_dir / "repro_custom"
+    if repro_custom.exists():
+        shutil.rmtree(repro_custom)
+
+    # Count only actual files, not directories
+    files = [f for f in Path(globals.inputs_dir).iterdir() if f.is_file()]
+
+    if not files:
+        print(f"\n[ERROR] No fixtures were downloaded. Cannot proceed.")
+        print(f"This usually means the repros don't have artifacts attached yet.")
+        raise typer.Exit(code=1)
+
+    print(f"Deduplicating {len(files)} downloaded fixture(s)...")
+    num_duplicates = deduplicate_fixtures_by_hash(globals.inputs_dir)
+    if num_duplicates > 0:
+        print(f"Removed {num_duplicates} duplicate(s)")
+
+    for section_name in section_names_list:
+        harness = _infer_raw_binary_harness(section_name)
+        if harness is not None:
+            converted = _convert_raw_crashes_to_contexts(globals.inputs_dir, harness)
+            if converted > 0:
+                default_harness_ctx = next(
+                    name for name, obj in HARNESS_MAP.items() if obj is harness
+                )
+                print(
+                    f"Converted {converted} raw crash file(s) to {harness.context_extension} context(s)"
+                )
+
+    create_fixtures_dir = globals.output_dir / "create_fixtures"
+    if create_fixtures_dir.exists():
+        shutil.rmtree(create_fixtures_dir)
+    create_fixtures_dir.mkdir(parents=True, exist_ok=True)
+
+    run_tests_output = globals.output_dir / "test_results"
+
+    create_fixtures(
+        input=globals.inputs_dir,
+        default_harness_ctx=default_harness_ctx,
+        reference_shared_library=reference_shared_library,
+        shared_libraries=shared_libraries,
+        output_dir=create_fixtures_dir,
+        num_processes=num_processes,
+        readable=False,
+        output_format="auto",
+        only_keep_passing=False,
+        organize_fixture_dir=False,
+        log_level=log_level,
+        debug_mode=debug_mode,
+    )
+
+    shutil.rmtree(globals.inputs_dir)
+    shutil.copytree(create_fixtures_dir, globals.inputs_dir)
+    shutil.rmtree(create_fixtures_dir)
+
+    return run_tests(
+        input=globals.inputs_dir,
+        reference_shared_library=reference_shared_library,
+        default_harness_ctx=default_harness_ctx,
+        shared_libraries=shared_libraries,
+        output_dir=run_tests_output,
+        num_processes=num_processes,
+        randomize_output_buffer=False,
+        log_chunk_size=10000,
+        verbose=True,
+        consensus_mode=False,
+        core_bpf_mode=False,
+        ignore_compute_units_mode=False,
+        failures_only=False,
+        save_failures=True,
+        save_successes=True,
+        log_level=log_level,
+        debug_mode=debug_mode,
+        fail_early=False,
+    )
+
+
+def _infer_raw_binary_harness(lineage: str) -> "HarnessCtx | None":
+    """If *lineage* maps to a raw_binary_io harness, return it.
+    Returns None otherwise (including for normal protobuf harnesses)."""
+    for entrypoint, harness in ENTRYPOINT_HARNESS_MAP.items():
+        if not harness.raw_binary_io:
+            continue
+        core = (
+            entrypoint.removeprefix("sol_compat_")
+            .removesuffix("_v1")
+            .removesuffix("_v2")
+        )
+        if core and core in lineage:
+            return harness
+    return None
+
+
+def _convert_raw_crashes_to_contexts(inputs_dir: Path, harness: "HarnessCtx") -> int:
+    """Convert raw (non-protobuf) .fix files in *inputs_dir* into context
+    protobuf files that a raw_binary_io harness can consume.  Returns
+    the number of files converted."""
+    from test_suite.multiprocessing_utils import _MetadataOnlyFixture
+
+    converted = 0
+    for fix_file in list(inputs_dir.rglob(f"*{FIXTURE_EXTENSION}")):
+        with open(fix_file, "rb") as f:
+            raw = f.read()
+
+        try:
+            meta = _MetadataOnlyFixture()
+            meta.ParseFromString(raw)
+            if meta.HasField("metadata") and meta.metadata.fn_entrypoint:
+                continue
+        except Exception:
+            pass
+
+        try:
+            ctx = harness.context_type()
+            ctx.data = raw
+            ctx_path = fix_file.with_suffix(harness.context_extension)
+            with open(ctx_path, "wb") as f:
+                f.write(ctx.SerializeToString(deterministic=True))
+            fix_file.unlink()
+            converted += 1
+        except Exception as e:
+            print(f"  Warning: failed to convert {fix_file.name}: {e}")
+    return converted
+
+
+@app.command(help="Debug a single repro by hash.")
+def debug_mismatch(
+    repro_hash: str = typer.Argument(
+        ...,
+        help="Hash of the repro to debug",
+    ),
+    lineage: str = typer.Option(
+        ...,
+        "--lineage",
+        "-l",
+        help="Lineage name (e.g., sol_vm_syscall_cpi_rust_diff_hf)",
+    ),
+    reference_shared_library: Path = typer.Option(
+        Path(os.getenv("SOLFUZZ_TARGET", "")),
+        "--solana-target",
+        "-s",
+        help="Solana (or ground truth) shared object (.so) target file path",
+    ),
+    shared_libraries: List[Path] = typer.Option(
+        [Path(os.getenv("FIREDANCER_TARGET", ""))],
+        "--target",
+        "-t",
+        help="Shared object (.so) target file paths to test against reference",
+    ),
+    output_dir: Path = typer.Option(
+        ...,
+        "--output-dir",
+        "-o",
+        help="Output directory for test results",
+    ),
+    default_harness_ctx: str = typer.Option(
+        "InstrHarness",
+        "--default-harness-type",
+        "-h",
+        help="Harness type to use for Context protobufs",
+    ),
+    log_level: int = typer.Option(
+        5,
+        "--log-level",
+        help="FD logging level",
+    ),
+    randomize_output_buffer: bool = typer.Option(
+        False,
+        "--randomize-output-buffer",
+        "-r",
+        help="Randomizes bytes in output buffer before shared library execution",
+    ),
+    debug_mode: bool = typer.Option(
+        False,
+        "--debug",
+        "-d",
+        help="Enable debug mode for detailed output",
+    ),
+):
+    """Debug a single repro by downloading and testing it."""
     initialize_process_output_buffers(randomize_output_buffer=randomize_output_buffer)
 
     globals.output_dir = output_dir
@@ -641,149 +1711,146 @@ def debug_mismatches(
     globals.output_dir.mkdir(parents=True, exist_ok=True)
 
     globals.inputs_dir = globals.output_dir / "inputs"
-
     if globals.inputs_dir.exists():
         shutil.rmtree(globals.inputs_dir)
     globals.inputs_dir.mkdir(parents=True, exist_ok=True)
 
-    fuzzcorp_cookie = os.getenv("FUZZCORP_COOKIE")
-    repro_urls_list = repro_urls.split(",") if repro_urls else []
-    section_names_list = section_names.split(",") if section_names else []
+    try:
+        api_origin = get_octane_api_origin()
+        print(f"\nUsing Octane API at {api_origin}")
 
-    if len(section_names_list) != 0:
-        curl_command = f"curl {fuzzcorp_url} --cookie s={fuzzcorp_cookie}"
-        result = subprocess.run(
-            curl_command, shell=True, capture_output=True, text=True
+        print(f"\nDownloading repro {repro_hash} from lineage {lineage}...")
+
+        # Download the repro
+        result = download_and_process((lineage, repro_hash))
+
+        # Handle result
+        if isinstance(result, dict):
+            if not result.get("success"):
+                print(f"[ERROR] Download failed: {result['message']}")
+                raise typer.Exit(code=1)
+            print(
+                f"Downloaded {result.get('fixtures', 0)} fixture(s) from {result.get('artifacts', 0)} artifact(s)\n"
+            )
+        else:
+            # Legacy string result
+            if result.startswith("Error") or result.startswith("Failed"):
+                print(f"[ERROR] {result}")
+                raise typer.Exit(code=1)
+            print(f"{result}\n")
+
+        # Convert raw crash files to context protobufs if needed.
+        # Targets like gossip (raw_binary_io) use raw binary inputs, not
+        # protobuf fixtures.
+        harness_ctx_for_lineage = _infer_raw_binary_harness(lineage)
+        if harness_ctx_for_lineage is not None:
+            converted = _convert_raw_crashes_to_contexts(
+                globals.inputs_dir, harness_ctx_for_lineage
+            )
+            if converted > 0:
+                default_harness_ctx = next(
+                    name
+                    for name, obj in HARNESS_MAP.items()
+                    if obj is harness_ctx_for_lineage
+                )
+                print(
+                    f"Converted {converted} raw crash file(s) to {harness_ctx_for_lineage.context_extension} context(s)"
+                )
+
+        # Deduplicate
+        print("Deduplicating fixtures...")
+        num_duplicates = deduplicate_fixtures_by_hash(globals.inputs_dir)
+        if num_duplicates > 0:
+            print(f"Removed {num_duplicates} duplicate(s)")
+
+        # Create fixtures
+        create_fixtures_dir = globals.output_dir / "create_fixtures"
+        if create_fixtures_dir.exists():
+            shutil.rmtree(create_fixtures_dir)
+        create_fixtures_dir.mkdir(parents=True, exist_ok=True)
+
+        run_tests_output = globals.output_dir / "test_results"
+
+        print("Creating fixtures...")
+        create_fixtures(
+            input=globals.inputs_dir,
+            default_harness_ctx=default_harness_ctx,
+            reference_shared_library=reference_shared_library,
+            shared_libraries=shared_libraries,
+            output_dir=create_fixtures_dir,
+            num_processes=1,  # Single repro, no need for parallel
+            readable=False,
+            output_format="auto",
+            only_keep_passing=False,
+            organize_fixture_dir=False,
+            log_level=log_level,
+            debug_mode=debug_mode,
         )
-        page_content = result.stdout
-        soup = BeautifulSoup(page_content, "html.parser")
-        for section_name in section_names_list:
-            current_section_count = 0
-            print(f"Getting links from section {section_name}...")
-            section_anchor = soup.find("a", {"name": f"lin_{section_name}"})
 
-            if section_anchor:
-                next_element = section_anchor.find_next_sibling()
-                while next_element:
-                    if next_element.name == "table":
-                        hrefs = [
-                            a["href"] for a in next_element.find_all("a", href=True)
-                        ]
-                        for href in hrefs:
-                            if (
-                                section_limit != 0
-                                and current_section_count >= section_limit
-                            ):
-                                break
-                            repro_urls_list.append(urljoin(fuzzcorp_url, href))
-                            current_section_count += 1
-                        break
-                    elif (
-                        next_element.name == "p"
-                        and "No bugs found" in next_element.text
-                    ):
-                        print(f"No bugs found for section {section_name}.")
-                        break
-                    elif next_element.name == "a" and next_element.has_attr("name"):
-                        print(f"No table found in section {section_name}.")
-                        break
-
-                    next_element = next_element.find_next_sibling()
-
-                if not next_element:
-                    print(f"No relevant content found after section {section_name}.")
-            else:
-                print(f"Section {section_name} not found.")
-
-    custom_data_urls = []
-    for url in repro_urls_list:
-        result = subprocess.run(
-            ["curl", "--cookie", f"s={fuzzcorp_cookie}", f"{url}.bash"],
-            capture_output=True,
-            text=True,
+        print("Running tests...")
+        run_tests(
+            input=create_fixtures_dir,
+            default_harness_ctx=default_harness_ctx,
+            reference_shared_library=reference_shared_library,
+            shared_libraries=shared_libraries,
+            output_dir=run_tests_output,
+            num_processes=1,  # Single repro, no need for parallel
+            randomize_output_buffer=randomize_output_buffer,
+            log_chunk_size=10000,
+            verbose=True,  # Verbose for single repro debugging
+            consensus_mode=False,
+            core_bpf_mode=False,
+            ignore_compute_units_mode=False,
+            save_failures=True,
+            save_successes=True,
+            log_level=log_level,
+            debug_mode=debug_mode,
+            fail_early=False,
         )
-        start_index = result.stdout.find("REPRO_CUSTOM_URL=")
-        end_index = result.stdout.find("\n", start_index)
-        custom_url = result.stdout[
-            start_index + len("REPRO_CUSTOM_URL=") + 1 : end_index - 1
-        ].strip()
-        if custom_url == "":
-            print(f"Failed to get custom URL from {url}")
-            continue
-        custom_data_urls.append(custom_url)
 
-    ld_preload = os.environ.pop("LD_PRELOAD", None)
+        # Show results
+        print(f"\nResults:")
+        print(f"   Output directory: {output_dir}")
+        print(f"   Fixtures directory: {globals.inputs_dir}")
+        print(f"   Test results: {run_tests_output}")
 
-    num_test_cases = len(custom_data_urls)
-    print("Downloading tests...")
-    results = []
-    with Pool(
-        processes=num_processes,
-        initializer=initialize_process_output_buffers,
-        initargs=(randomize_output_buffer,),
-    ) as pool:
-        for result in tqdm.tqdm(
-            pool.imap(download_and_process, custom_data_urls),
-            total=num_test_cases,
-        ):
-            results.append(result)
+        # Show vimdiff command if there are failures
+        failed_protobufs = run_tests_output / "failed_protobufs"
+        if failed_protobufs.exists() and list(failed_protobufs.glob("*")):
+            libsolfuzz = run_tests_output / "libsolfuzz_agave"
+            libfd = run_tests_output / "libfd_exec_sol_compat"
+            first_failure = next(failed_protobufs.glob("*")).stem
+            print(f"\nTo view differences:")
+            print(
+                f"   vimdiff {libsolfuzz}/{first_failure}.txt {libfd}/{first_failure}.txt"
+            )
 
-    if ld_preload is not None:
-        os.environ["LD_PRELOAD"] = ld_preload
-
-    repro_custom = globals.output_dir / "repro_custom"
-    if repro_custom.exists():
-        shutil.rmtree(repro_custom)
-
-    files = glob(str(globals.inputs_dir) + "/*")
-
-    for i in range(len(files)):
-        for j in range(i + 1, len(files)):
-            if (
-                os.path.exists(files[i])
-                and os.path.exists(files[j])
-                and filecmp.cmp(files[i], files[j], shallow=False)
-            ):
-                os.remove(files[j])
-
-    run_tests(
-        input=globals.inputs_dir,
-        reference_shared_library=reference_shared_library,
-        default_harness_ctx=default_harness_ctx,
-        shared_libraries=shared_libraries,
-        output_dir=globals.output_dir / "test_results",
-        num_processes=num_processes,
-        randomize_output_buffer=False,
-        log_chunk_size=10000,
-        verbose=True,
-        consensus_mode=False,
-        failures_only=False,
-        save_failures=True,
-        save_successes=True,
-        log_level=log_level,
-    )
+    except Exception as e:
+        print(f"[ERROR] Failed to debug repro: {e}")
+        traceback.print_exc()
+        raise typer.Exit(code=1)
 
 
 @app.command(
     help=f"""
-        Regenerate Fixture messages by checking FeatureSet compatibility with the target shared library. 
+        Regenerate features in fixture messages.
     """
 )
 def regenerate_fixtures(
     input: Path = typer.Option(
-        Path("corpus8"),
+        ...,
         "--input",
         "-i",
         help=f"Either a file or directory containing messages",
     ),
     shared_library: Path = typer.Option(
-        Path(os.getenv("SOLFUZZ_TARGET", "impl/lib/libsolfuzz_agave_v2.0.so")),
+        Path(os.getenv("SOLFUZZ_TARGET", "")),
         "--target",
         "-t",
         help="Shared object (.so) target file path to execute",
     ),
     output_dir: Path = typer.Option(
-        Path("regenerated_fixtures"),
+        ...,
         "--output-dir",
         "-o",
         help="Output directory for regenerated fixtures",
@@ -794,17 +1861,43 @@ def regenerate_fixtures(
         "-d",
         help="Only print the fixtures that would be regenerated",
     ),
-    all_fixtures: bool = typer.Option(
-        False,
-        "--all-fixtures",
-        "-a",
-        help="Regenerate all fixtures, regardless of FeatureSet compatibility. Will apply minimum compatible features.",
+    add_features: List[str] = typer.Option(
+        [],
+        "--add-feature",
+        "-f",
+        help="List of feature pubkeys to force add to the fixtures.",
+    ),
+    remove_features: List[str] = typer.Option(
+        [],
+        "--remove-feature",
+        "-r",
+        help="List of feature pubkeys to force remove from the fixtures.",
+    ),
+    rekeyed_features: List[str] = typer.Option(
+        [],
+        "--rekey-feature",
+        "-k",
+        help="List of feature pubkeys to rekey in the fixtures, formatted 'old/new' (e.g. `--rekey-feature old/new`).",
+    ),
+    num_processes: int = typer.Option(
+        4, "--num-processes", "-p", help="Number of processes to use"
     ),
     log_level: int = typer.Option(
         5,
         "--log-level",
         "-l",
         help="FD logging level",
+    ),
+    verbose: bool = typer.Option(
+        False,
+        "--verbose",
+        "-v",
+        help="Verbose output: print filenames that will be regenerated",
+    ),
+    debug_mode: bool = typer.Option(
+        False,
+        "--debug-mode",
+        help="Enables debug mode, which spawns a single child process for easier debugging",
     ),
 ):
     globals.output_dir = output_dir
@@ -814,89 +1907,129 @@ def regenerate_fixtures(
         shutil.rmtree(globals.output_dir)
     globals.output_dir.mkdir(parents=True, exist_ok=True)
 
-    lib: ctypes.CDLL = ctypes.CDLL(shared_library)
+    lib = load_shared_library_safe(str(shared_library))
     lib.sol_compat_init(log_level)
     globals.target_libraries[shared_library] = lib
     initialize_process_output_buffers()
 
-    test_cases = list(input.iterdir()) if input.is_dir() else [input]
+    if input.is_file():
+        test_cases = [input]
+    else:
+        # Recursively find all files in the directory with supported extensions
+        test_cases = []
+        supported_extensions = get_all_supported_extensions()
+        for ext in supported_extensions:
+            for file_path in input.rglob(f"*{ext}"):
+                if file_path.is_file():
+                    test_cases.append(file_path)
     num_regenerated = 0
 
-    for file in test_cases:
-        fixture = read_fixture(file)
-        harness_ctx = ENTRYPOINT_HARNESS_MAP[fixture.metadata.fn_entrypoint]
+    globals.features_to_add = set(
+        map(features_utils.feature_bytes_to_ulong, add_features)
+    )
+    globals.features_to_remove = set(
+        map(features_utils.feature_bytes_to_ulong, remove_features)
+    )
+    globals.target_features = features_utils.get_sol_compat_features_t(lib)
+    globals.rekey_features = list(
+        tuple(map(features_utils.feature_bytes_to_ulong, feature.split("/")))
+        for feature in rekeyed_features
+    )
 
-        target_features = features_utils.get_sol_compat_features_t(lib)
-        features_path = pb_utils.find_field_with_type(
-            harness_ctx.context_type.DESCRIPTOR, context_pb.FeatureSet.DESCRIPTOR
+    globals.regenerate_dry_run = dry_run
+    globals.regenerate_verbose = verbose
+
+    try:
+        results = process_items(
+            test_cases,
+            regenerate_fixture,
+            num_processes=num_processes,
+            debug_mode=debug_mode,
+            initializer=initialize_process_globals_for_regeneration,
+            initargs=(
+                output_dir,
+                shared_library,
+                shared_library,
+                log_level,
+                globals.features_to_add,
+                globals.features_to_remove,
+                globals.rekey_features,
+                dry_run,
+                verbose,
+            ),
+            desc="Regenerating",
+            use_processes=True,
         )
-
-        # TODO: support multiple FeatureSet fields
-        assert len(features_path) == 1, "Only one FeatureSet field is supported"
-        features_path = features_path[0]
-
-        features = pb_utils.access_nested_field_safe(fixture.input, features_path)
-        feature_set = set(features.features) if features else set()
-
-        regenerate = True
-        if not all_fixtures:
-            # Skip regeneration if the features are already compatible with the target
-            if features_utils.is_featureset_compatible(target_features, feature_set):
-                regenerate = False
-
-        if regenerate:
-            num_regenerated += 1
-            if dry_run:
-                print(f"Would regenerate {file}")
-            else:
-                print(f"Regenerating {file}")
-                # Apply minimum compatible features
-                if features is not None:
-                    features.features[:] = features_utils.min_compatible_featureset(
-                        target_features, feature_set
-                    )
-                regenerated_fixture = create_fixture_from_context(
-                    harness_ctx, fixture.input
-                )
-                write_fixture_to_disk(
-                    harness_ctx,
-                    file.stem,
-                    regenerated_fixture.SerializeToString(),
-                )
+    except BrokenProcessPool:
+        raise typer.Exit(code=1)
+    num_regenerated = sum(results)
 
     lib.sol_compat_fini()
-    print(f"Regenerated {num_regenerated} fixtures")
+    print(f"Regenerated {num_regenerated} / {len(test_cases)} fixtures")
+    return True
 
 
 @app.command(
     help=f"""
-        Regenerate all fixtures in provided test-vectors folder
+        Regenerate features for fixtures in provided test-vectors folder.
     """
 )
-def regenerate_all_fixtures(
+def mass_regenerate_fixtures(
     test_vectors: Path = typer.Option(
-        Path("corpus8"),
+        ...,
         "--input",
         "-i",
         help=f"Input test-vectors directory",
     ),
     output_dir: Path = typer.Option(
-        Path("/tmp/regenerated_fixtures"),
+        ...,
         "--output-dir",
         "-o",
         help="Output directory for regenerated fixtures",
     ),
     shared_library: Path = typer.Option(
-        Path(os.getenv("SOLFUZZ_TARGET", "impl/lib/libsolfuzz_agave_v2.0.so")),
+        Path(os.getenv("SOLFUZZ_TARGET", "")),
         "--target",
         "-t",
         help="Shared object (.so) target file path to execute",
     ),
-    stubbed_shared_library: Path = typer.Option(
-        Path(os.getenv("SOLFUZZ_STUBBED_TARGET", "impl/lib/libsolfuzz_firedancer.so")),
-        "--stubbed-target",
-        "-s",
-        help="Stubbed shared object (.so) target file path to execute",
+    add_features: List[str] = typer.Option(
+        [],
+        "--add-feature",
+        "-f",
+        help="List of feature pubkeys to force add to the fixtures.",
+    ),
+    remove_features: List[str] = typer.Option(
+        [],
+        "--remove-feature",
+        "-r",
+        help="List of feature pubkeys to force remove from the fixtures.",
+    ),
+    rekeyed_features: List[str] = typer.Option(
+        [],
+        "--rekey-feature",
+        "-k",
+        help="List of feature pubkeys to rekey in the fixtures, formatted 'old/new' (e.g. `--rekey-feature old/new`).",
+    ),
+    num_processes: int = typer.Option(
+        4, "--num-processes", "-p", help="Number of processes to use"
+    ),
+    dry_run: bool = typer.Option(
+        False,
+        "--dry-run",
+        "-d",
+        help="Only print the fixtures that would be regenerated",
+    ),
+    verbose: bool = typer.Option(
+        False,
+        "--verbose",
+        "-v",
+        help="Verbose output: print filenames that will be regenerated",
+    ),
+    debug_mode: bool = typer.Option(
+        False,
+        "--debug-mode",
+        help="Enables debug mode, which disables multiprocessing",
     ),
 ):
     globals.output_dir = output_dir
@@ -944,26 +2077,22 @@ def regenerate_all_fixtures(
         print(
             f"Regenerating fixtures for {source_folder} with harness type {folder_harness_type}"
         )
-        if folder_harness_type in ["CpiHarness"]:
-            regenerate_fixtures(
-                input=Path(source_folder),
-                shared_library=stubbed_shared_library,
-                output_dir=Path(output_folder),
-                dry_run=False,
-                all_fixtures=True,
-            )
-        elif folder_harness_type in ["ElfLoaderHarness"]:
-            shutil.copytree(source_folder, output_folder, dirs_exist_ok=True)
-        else:
-            regenerate_fixtures(
-                input=Path(source_folder),
-                shared_library=shared_library,
-                output_dir=Path(output_folder),
-                dry_run=False,
-                all_fixtures=True,
-            )
+        regenerate_fixtures(
+            input=Path(source_folder),
+            shared_library=shared_library,
+            output_dir=Path(output_folder),
+            dry_run=dry_run,
+            add_features=add_features,
+            remove_features=remove_features,
+            rekeyed_features=rekeyed_features,
+            num_processes=num_processes,
+            verbose=verbose,
+            log_level=5,
+            debug_mode=debug_mode,
+        )
 
     print(f"Regenerated fixtures from {test_vectors} to {output_dir}")
+    return True
 
 
 @app.command(
@@ -973,16 +2102,22 @@ def regenerate_all_fixtures(
 )
 def exec_fixtures(
     input: Path = typer.Option(
-        None,
+        ...,
         "--input",
         "-i",
         help=f"Input protobuf file or directory of protobuf files",
     ),
     shared_library: Path = typer.Option(
-        Path("impl/firedancer/build/native/clang/lib/libfd_exec_sol_compat.so"),
+        ...,
         "--target",
         "-t",
         help="Shared object (.so) target file path to execute",
+    ),
+    output_dir: Path = typer.Option(
+        ...,
+        "--output-dir",
+        "-o",
+        help="Output directory for test results",
     ),
     randomize_output_buffer: bool = typer.Option(
         False,
@@ -999,47 +2134,90 @@ def exec_fixtures(
     num_processes: int = typer.Option(
         4, "--num-processes", "-p", help="Number of processes to use"
     ),
+    failures_only: bool = typer.Option(
+        False,
+        "--failures-only",
+        "-f",
+        help="Only log failed test cases",
+    ),
+    save_failures: bool = typer.Option(
+        False,
+        "--save-failures",
+        "-sf",
+        help="Saves failed test cases to results directory",
+    ),
+    save_successes: bool = typer.Option(
+        False,
+        "--save-successes",
+        "-ss",
+        help="Saves successful test cases to results directory",
+    ),
+    debug_mode: bool = typer.Option(
+        False,
+        "--debug-mode",
+        "-d",
+        help="Enables debug mode, which spawns a single child process for easier debugging",
+    ),
 ):
+    # Specify globals
+    globals.output_dir = output_dir
+
+    # Create the output directory, if necessary
+    if globals.output_dir.exists():
+        shutil.rmtree(globals.output_dir)
+    globals.output_dir.mkdir(parents=True, exist_ok=True)
+
+    # Make expected and actual results directories
+    (globals.output_dir / "expected").mkdir(parents=True, exist_ok=True)
+    (globals.output_dir / "actual").mkdir(parents=True, exist_ok=True)
+
     # Initialize output buffers and shared library
     initialize_process_output_buffers(randomize_output_buffer=randomize_output_buffer)
-    try:
-        lib = ctypes.CDLL(shared_library)
-        lib.sol_compat_init(log_level)
-        globals.target_libraries[shared_library] = lib
-        globals.reference_shared_library = shared_library
-    except:
-        set_ld_preload_asan()
+    lib = load_shared_library_safe(str(shared_library))
+    lib.sol_compat_init(log_level)
+    globals.target_libraries[shared_library] = lib
+    globals.reference_shared_library = shared_library
 
-    test_cases = list(input.iterdir()) if input.is_dir() else [input]
+    if input.is_file():
+        test_cases = [input]
+    else:
+        # Recursively find all files in the directory with supported extensions
+        test_cases = []
+        supported_extensions = get_all_supported_extensions()
+        for ext in supported_extensions:
+            for file_path in input.rglob(f"*{ext}"):
+                if file_path.is_file():
+                    test_cases.append(file_path)
     num_test_cases = len(test_cases)
     print("Running tests...")
-    results = []
-    with Pool(
-        processes=num_processes,
-        initializer=initialize_process_output_buffers,
-        initargs=(randomize_output_buffer,),
-    ) as pool:
-        for result in tqdm.tqdm(
-            pool.imap(execute_fixture, test_cases),
-            total=num_test_cases,
-        ):
-            results.append(result)
+    try:
+        test_case_results = process_items(
+            test_cases,
+            execute_fixture,
+            num_processes=num_processes,
+            debug_mode=debug_mode,
+            initializer=initialize_process_output_buffers,
+            initargs=(randomize_output_buffer,),
+            desc="Running tests",
+            use_processes=True,
+        )
+    except BrokenProcessPool:
+        raise typer.Exit(code=1)
 
-    passed = 0
-    failed = 0
-    skipped = 0
-    failed_tests = []
-    skipped_tests = []
+    print("Logging results...")
+    passed, failed, skipped, target_log_files, failed_tests, skipped_tests = (
+        log_results(
+            test_cases,
+            test_case_results,
+            [Path("expected"), Path("actual")],
+            10000,
+            failures_only,
+            save_failures,
+            save_successes,
+        )
+    )
 
-    for file, status in results:
-        if status == None:
-            skipped += 1
-            skipped_tests.append(file)
-        elif status == 1:
-            passed += 1
-        else:
-            failed += 1
-            failed_tests.append(file)
+    lib.sol_compat_fini()
 
     print(f"Total test cases: {passed + failed + skipped}")
     print(f"Passed: {passed}, Failed: {failed}, Skipped: {skipped}")
@@ -1048,7 +2226,166 @@ def exec_fixtures(
     if skipped != 0:
         print(f"Skipped tests: {skipped_tests}")
 
-    lib.sol_compat_fini()
+    return (failed == 0) and (skipped == 0) and (passed > 0)
+
+
+@app.command(
+    help=f"""
+            Set up environment for debugging a mismatch
+            """
+)
+def create_env(
+    reference_shared_library: Path = typer.Option(
+        Path(os.getenv("SOLFUZZ_TARGET", "")),
+        "--solana-target",
+        "-s",
+        help="Solana (or ground truth) shared object (.so) target file path",
+    ),
+    default_harness_ctx: str = typer.Option(
+        "InstrHarness",
+        "--default-harness-type",
+        "-h",
+        help=f"Harness type to use for Context protobufs",
+    ),
+    shared_libraries: List[Path] = typer.Option(
+        [Path(os.getenv("FIREDANCER_TARGET", ""))],
+        "--target",
+        "-t",
+        help="Shared object (.so) target file paths (pairs with --keep-passing)."
+        f" Targets must have required function entrypoints defined",
+    ),
+    output_dir: Path = typer.Option(
+        ...,
+        "--output-dir",
+        "-o",
+        help=f"Output directory for messages",
+    ),
+    repro_urls: str = typer.Option(
+        "", "--repro-urls", "-u", help="Comma-delimited list of repro URLs"
+    ),
+    section_names: str = typer.Option(
+        "",
+        "--section-names",
+        "-n",
+        help="Comma-delimited list of lineage names",
+    ),
+    log_level: int = typer.Option(
+        5,
+        "--log-level",
+        "-L",
+        help="FD logging level",
+    ),
+    randomize_output_buffer: bool = typer.Option(
+        False,
+        "--randomize-output-buffer",
+        "-r",
+        help="Randomizes bytes in output buffer before shared library execution",
+    ),
+    num_processes: int = typer.Option(
+        4, "--num-processes", "-p", help="Number of processes to use"
+    ),
+    section_limit: int = typer.Option(
+        0, "--section-limit", "-l", help="Limit number of fixture per section"
+    ),
+    firedancer_repo_path: Path = typer.Option(
+        os.getenv("FIREDANCER_DIR"),
+        "--firedancer-repo",
+        "-fd",
+        help="Path to firedancer repository",
+    ),
+    test_vectors_repos_path: Path = typer.Option(
+        os.getenv("TEST_VECTORS_DIR"),
+        "--test-vectors-repo",
+        "-tv",
+        help="Path to test-vectors repository",
+    ),
+    debug_mode: bool = typer.Option(
+        False,
+        "--debug-mode",
+        "-d",
+        help="Enables debug mode, which disables multiprocessing",
+    ),
+):
+    lists = [
+        f"{file.parent.name}/{file.name}"
+        for file in firedancer_repo_path.glob(
+            "contrib/test/test-vectors-fixtures/*fixtures*/*list"
+        )
+    ]
+
+    max_width = max(len(option) for option in lists) + 2
+
+    print("Select correct list for mismatch:")
+    for i, option in enumerate(lists, start=1):
+        print(f"{i}. {option}".ljust(max_width), end="\t")
+        if i % 4 == 0:
+            print()
+
+    if len(lists) % 4 != 0:
+        print()
+
+    while True:
+        try:
+            choice = int(input("Enter the list of your choice: "))
+            if 1 <= choice <= len(lists):
+                selected_option = lists[choice - 1]
+                break
+            else:
+                print(f"Please enter a number between 1 and {len(lists)}.")
+        except ValueError:
+            print("Invalid input. Please enter a number.")
+
+    print(f"Adding fixture to: {selected_option}")
+    list_path = glob(
+        str(firedancer_repo_path)
+        + f"/contrib/test/test-vectors-fixtures/{selected_option}"
+    )[0]
+
+    print("Running debug_mismatches to test fixtures...")
+    passed = debug_mismatches(
+        reference_shared_library=reference_shared_library,
+        default_harness_ctx=default_harness_ctx,
+        shared_libraries=shared_libraries,
+        output_dir=output_dir,
+        repro_urls=repro_urls,
+        section_names=section_names,
+        log_level=log_level,
+        randomize_output_buffer=randomize_output_buffer,
+        num_processes=num_processes,
+        section_limit=section_limit,
+        debug_mode=debug_mode,
+    )
+
+    if passed:
+        print("All fixtures already pass")
+        raise typer.Exit(code=0)
+
+    failures = glob(str(output_dir) + "/test_results/failed_protobufs/*")
+
+    print(
+        f"Adding {len(failures)} failed test(s) to {list_path} and copying to test vectors repository..."
+    )
+    for failure in failures:
+        with open(list_path, "r") as file:
+            lines = file.readlines()
+
+        last_line = lines[-1].strip()
+
+        failure_path = os.path.dirname(last_line) + "/" + os.path.basename(failure)
+        with open(list_path, "a") as file:
+            file.write(failure_path + "\n")
+        print(f"\nAdded {os.path.basename(failure)} to {list_path}")
+
+        failure_test_vector_path = failure_path.replace(
+            "dump/test-vectors", str(test_vectors_repos_path)
+        )
+        shutil.copy2(failure, os.path.dirname(failure_test_vector_path))
+        print(f"Copied to {os.path.dirname(failure_test_vector_path)}")
+
+    print(f"Successfully processed {len(failures)} failed test(s)")
+    print(f"Updated list file: {list_path}")
+    print(f"Copied fixtures to: {test_vectors_repos_path}")
+    return True
 
 
 if __name__ == "__main__":

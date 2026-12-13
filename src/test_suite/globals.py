@@ -1,3 +1,4 @@
+from test_suite.features_utils import TargetFeaturePool
 from test_suite.fuzz_interface import HarnessCtx
 
 # Global variables that can be accessed from processes.
@@ -24,6 +25,10 @@ feature_pool = None
 # (For fixtures) Whether to output in human-readable format
 readable = False
 
+# (For fixtures) Output format: 'auto', 'protobuf', or 'flatbuffers'
+# 'auto' upgrades to FlatBuffers when supported
+output_format = "auto"
+
 # (For fixtures) Whether to organize fixtures by program type
 organize_fixture_dir = False
 
@@ -35,3 +40,29 @@ default_harness_ctx: HarnessCtx = None
 
 # Whether to run in consensus mode
 consensus_mode: bool = False
+
+# Whether to run in core bpf mode
+core_bpf_mode: bool = False
+
+# Whether to run in "ignore compute units" mode
+ignore_compute_units_mode: bool = False
+
+# For regenerating fixtures
+features_to_add: set[int] = set()
+features_to_remove: set[int] = set()
+rekey_features: list[tuple[int, ...]] = []
+target_features: TargetFeaturePool = None
+regenerate_dry_run: bool = False
+regenerate_verbose: bool = False
+
+# For download progress tracking (shared across threads)
+download_progress_bar = None
+
+# For downloads: whether to download all artifacts or only the latest
+download_all_artifacts: bool = False
+
+# For downloads: input directory for fixtures
+inputs_dir = None
+
+# For downloads: cache of repro metadata
+repro_metadata_cache = None
